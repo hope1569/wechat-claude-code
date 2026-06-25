@@ -1,6 +1,6 @@
 {
   "name": "wechat-claude-code",
-  "version": "1.0.0",
+  "version": "0.1.1",
   "description": "Chat with Claude Code from WeChat - a Claude Code Skill that bridges personal WeChat to local Claude Code",
   "type": "module",
   "scripts": {
@@ -26,6 +26,6 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Wechat-ggGitHub/wechat-claude-code.git"
+    "url": "https://github.com/hope1569/wechat-claude-code.git"
   }
 }

@@ -332,6 +332,11 @@ export class PersistentClaudeSession {
             } else if ("errors" in rm && rm.errors.length > 0) {
               errorMessage = rm.errors.join("; ");
               logger.error("SDK returned error result", { errors: rm.errors });
+              // Force disconnect on SDK errors so next message creates a fresh session.
+              // Without this, the SDK's internal iterator stays in a broken state
+              // and subsequent queryIterator.next() calls hang for 60s (timeout).
+              this.connected = false;
+              this.inputStream?.done();
             }
             // Result message signals end of this turn
             break;

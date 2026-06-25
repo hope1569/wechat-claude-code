@@ -25,11 +25,11 @@
 
 ```bash
 # Windows PowerShell
-git clone https://github.com/xingranya/wechat-claude-code.git $env:USERPROFILE\.claude\skills\wechat-claude-code
+git clone https://github.com/hope1569/wechat-claude-code.git $env:USERPROFILE\.claude\skills\wechat-claude-code
 cd $env:USERPROFILE\.claude\skills\wechat-claude-code
 
 # macOS / Linux
-git clone https://github.com/xingranya/wechat-claude-code.git ~/.claude/skills/wechat-claude-code
+git clone https://github.com/hope1569/wechat-claude-code.git ~/.claude/skills/wechat-claude-code
 cd ~/.claude/skills/wechat-claude-code
 ```
 
