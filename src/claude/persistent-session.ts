@@ -7,6 +7,8 @@ import {
   type Options,
   type CanUseTool,
   type PermissionResult,
+  type Query as SDKQuery,
+  type McpStdioServerConfig,
 } from "@anthropic-ai/claude-agent-sdk";
 import { logger } from "../logger.js";
 
@@ -15,6 +17,7 @@ import { logger } from "../logger.js";
 // ---------------------------------------------------------------------------
 
 const TIMEOUT_SENTINEL = Symbol("MSG_TIMEOUT");
+const INTERRUPT_SENTINEL = Symbol("MSG_INTERRUPT");
 
 export interface SessionQueryOptions {
   prompt: string;
@@ -24,11 +27,14 @@ export interface SessionQueryOptions {
   }>;
   onText?: (text: string) => Promise<void>;
   onPermissionRequest?: (toolName: string, toolInput: string) => Promise<boolean>;
+  /** Optional signal for interrupting this query */
+  signal?: AbortSignal;
 }
 
 export interface SessionQueryResult {
   text: string;
   error?: string;
+  interrupted?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -95,11 +101,16 @@ export interface PersistentSessionConfig {
   cwd: string;
   model?: string;
   permissionMode?: "default" | "acceptEdits" | "plan" | "auto";
+  /** MCP server configurations to pass to the SDK */
+  mcpServers?: Record<string, McpStdioServerConfig>;
+  /** Optional text appended to the default Claude Code system prompt */
+  systemPromptAppend?: string;
 }
 
 export class PersistentClaudeSession {
   private inputStream: InputStream | null = null;
   private queryIterator: AsyncIterator<SDKMessage> | null = null;
+  private queryObj: SDKQuery | null = null;
   private sessionConfig: PersistentSessionConfig;
   private connected = false;
   private connectPromise: Promise<void> | null = null;
@@ -113,6 +124,22 @@ export class PersistentClaudeSession {
 
   constructor(config: PersistentSessionConfig) {
     this.sessionConfig = config;
+  }
+
+  /** Interrupt the current query execution (Ctrl+C equivalent). */
+  async interrupt(): Promise<void> {
+    logger.info("Interrupting current session");
+    try {
+      if (this.queryObj) {
+        await this.queryObj.interrupt();
+      }
+    } catch (err) {
+      logger.warn("Interrupt error (non-fatal)", { error: String(err) });
+    }
+    this.inputStream?.done();
+    this.connected = false;
+    this.queryIterator = null;
+    this.queryObj = null;
   }
 
   get isConnected(): boolean {
@@ -197,30 +224,50 @@ export class PersistentClaudeSession {
       // all CLI versions). Permission bypass for "auto" mode is handled in
       // canUseTool above, not via SDK's "bypassPermissions" (which the
       // current Claude Code CLI does not support yet).
-      // Use "acceptEdits" as the baseline SDK permission mode (works with
-      // all CLI versions). "auto" is handled entirely in canUseTool above,
-      // not passed to the SDK.
       permissionMode: this.sessionConfig.permissionMode === "auto"
         ? "acceptEdits"
         : (this.sessionConfig.permissionMode ?? "acceptEdits"),
       model: this.sessionConfig.model,
       settingSources: ["user", "project"],
       canUseTool,
+      // Forward env so ANTHROPIC_AUTH_TOKEN etc reach the child process
+      env: {
+        ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN,
+        ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
+        ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL,
+        DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+        ANTHROPIC_CUSTOM_HEADERS: process.env.ANTHROPIC_CUSTOM_HEADERS,
+      },
     };
+
+    // Pass MCP server configs if provided
+    if (this.sessionConfig.mcpServers && Object.keys(this.sessionConfig.mcpServers).length > 0) {
+      (sdkOptions as any).mcpServers = this.sessionConfig.mcpServers;
+    }
+
+    // Append to system prompt if configured
+    if (this.sessionConfig.systemPromptAppend) {
+      sdkOptions.systemPrompt = {
+        type: 'preset' as const,
+        preset: 'claude_code' as const,
+        append: this.sessionConfig.systemPromptAppend,
+      };
+    }
 
     this.inputStream = new InputStream();
 
     // query() spawns the Claude Code process. It can throw if the
     // ProcessTransport isn't ready yet — we catch and retry in sendMessage().
-    let result: AsyncIterable<SDKMessage>;
+    let result: SDKQuery;
     try {
-      result = query({ prompt: this.inputStream, options: sdkOptions });
+      result = query({ prompt: this.inputStream, options: sdkOptions }) as unknown as SDKQuery;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       logger.error("Failed to create query", { error: msg });
       throw err;
     }
 
+    this.queryObj = result;
     this.queryIterator = result[Symbol.asyncIterator]();
     this.connected = true;
     logger.info("Persistent Claude session connected");
@@ -246,7 +293,7 @@ export class PersistentClaudeSession {
   }
 
   private async _sendMessage(options: SessionQueryOptions): Promise<SessionQueryResult> {
-    const { prompt, images, onText, onPermissionRequest } = options;
+    const { prompt, images, onText, onPermissionRequest, signal } = options;
 
     // Wire up the per-turn permission handler
     this.currentPermissionHandler = onPermissionRequest ?? null;
@@ -283,6 +330,14 @@ export class PersistentClaudeSession {
 
     try {
       while (this.queryIterator) {
+        // ── Check for interrupt/abort signal ──
+        if (signal?.aborted) {
+          this.connected = false;
+          errorMessage = "User cancelled";
+          logger.info("Session query interrupted by user");
+          break;
+        }
+
         // ── Timed next() — protects against process silently dying ──
         // The SDK process can crash without triggering an iterator "done",
         // causing queryIterator.next() to hang forever.  We race it
@@ -362,7 +417,8 @@ export class PersistentClaudeSession {
     }
 
     const fullText = textParts.join("\n").trim();
-    return { text: fullText, error: errorMessage };
+    const wasInterrupted = signal?.aborted || errorMessage === "User cancelled";
+    return { text: fullText, error: errorMessage, interrupted: wasInterrupted };
   }
 
   /** Promise that resolves after `ms` milliseconds. */

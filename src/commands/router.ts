@@ -1,7 +1,7 @@
 import type { Session } from '../session.js';
 import { findSkill } from '../claude/skill-scanner.js';
 import { logger } from '../logger.js';
-import { handleHelp, handleClear, handleModel, handleMode, handleStatus, handleSkills, handleUnknown } from './handlers.js';
+import { handleHelp, handleClear, handleCancel, handleModel, handleMode, handleStatus, handleSkills, handleUnknown } from './handlers.js';
 
 export interface CommandContext {
   accountId: string;
@@ -17,6 +17,7 @@ export interface CommandResult {
   reply?: string;
   handled: boolean;
   claudePrompt?: string; // If set, this text should be sent to Claude
+  cancelRequested?: boolean; // If set, the current execution should be cancelled
 }
 
 /**
@@ -25,6 +26,7 @@ export interface CommandResult {
  * Supported commands:
  *   /help     - Show help text with all available commands
  *   /clear    - Clear the current session
+ *   /cancel   - Interrupt the current execution
  *   /model <name> - Update the session model
  *   /mode [mode]  - View or change permission mode (default|acceptEdits|plan|auto)
  *   /status   - Show current session info
@@ -49,6 +51,9 @@ export function routeCommand(ctx: CommandContext): CommandResult {
       return handleHelp(args);
     case 'clear':
       return handleClear(ctx);
+    case 'cancel':
+    case 'stop':
+      return handleCancel(ctx);
     case 'model':
       return handleModel(ctx, args);
     case 'mode':

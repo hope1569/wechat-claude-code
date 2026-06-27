@@ -5,6 +5,7 @@ const HELP_TEXT = `可用命令：
 
   /help           显示帮助
   /clear          清除当前会话
+  /cancel         中断当前执行（Ctrl+C 等效）
   /model <名称>   切换 Claude 模型
   /mode [模式]    查看或切换权限模式
   /status         查看当前会话状态
@@ -46,6 +47,19 @@ export function handleClear(ctx: CommandContext): CommandResult {
   const newSession = ctx.clearSession();
   Object.assign(ctx.session, newSession);
   return { reply: '✅ 会话已清除，下次消息将开始新会话。', handled: true };
+}
+
+/**
+ * Handle /cancel command (non-processing state).
+ * During processing, /cancel is handled directly in main.ts with the interrupt signal.
+ */
+export function handleCancel(ctx: CommandContext): CommandResult {
+  if (ctx.session.state === 'processing') {
+    // This case is handled in main.ts with the actual interrupt signal.
+    // Return a sentinel so main.ts knows to interrupt.
+    return { handled: true, cancelRequested: true };
+  }
+  return { reply: '当前没有正在执行的任务。', handled: true };
 }
 
 export function handleModel(ctx: CommandContext, args: string): CommandResult {

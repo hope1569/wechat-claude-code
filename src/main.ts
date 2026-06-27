@@ -19,12 +19,59 @@ import { loadConfig, saveConfig } from './config.js';
 import { logger } from './logger.js';
 import { MessageType, type WeixinMessage, type GetUpdatesResp } from './wechat/types.js';
 import { loadSyncBuf, saveSyncBuf } from './wechat/sync-buf.js';
+import type { McpStdioServerConfig } from '@anthropic-ai/claude-agent-sdk';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 const MAX_MESSAGE_LENGTH = 2048;
+
+// ── MCP server config loader ──
+
+const CLAUDE_SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
+
+/** Load MCP server configurations from user's Claude settings.json */
+function loadUserMcpServers(): Record<string, McpStdioServerConfig> | undefined {
+  try {
+    const raw = readFileSync(CLAUDE_SETTINGS_PATH, 'utf-8');
+    const settings = JSON.parse(raw);
+    const servers = settings.mcpServers;
+    if (!servers || typeof servers !== 'object' || Object.keys(servers).length === 0) {
+      return undefined;
+    }
+    logger.info('Loaded MCP servers from user settings', { servers: Object.keys(servers) });
+    return servers as Record<string, McpStdioServerConfig>;
+  } catch (err) {
+    logger.debug('Could not load MCP servers from settings', { error: String(err) });
+    return undefined;
+  }
+}
+
+// ── DeepSeek Balance Checker ──
+
+async function getBalanceInfo(): Promise<string> {
+  try {
+    const apiKey = process.env.DEEPSEEK_API_KEY;
+    if (!apiKey) return '';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    const resp = await fetch('https://api.deepseek.com/user/balance', {
+      headers: { 'Authorization': `Bearer ${apiKey}` },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return '';
+    const data = await resp.json() as any;
+    const cny = data.balance_infos?.find((b: any) => b.currency === 'CNY');
+    if (cny?.total_balance) {
+      return `💰 余额: ¥${cny.total_balance}`;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
 
 function splitMessage(text: string, maxLen: number = MAX_MESSAGE_LENGTH): string[] {
   if (text.length <= maxLen) return [text];
@@ -204,7 +251,7 @@ async function runDaemon(): Promise<void> {
   }
 
   const api = new WeChatApi(account.botToken, account.baseUrl);
-  const sessionStore = createSessionStore();
+  const sessionStore = createSessionStore(config.workingDirectory);
   const session: Session = sessionStore.load(account.accountId);
 
   // Reset stale state from crash recovery (e.g., daemon killed while processing)
@@ -221,21 +268,34 @@ async function runDaemon(): Promise<void> {
     } catch {}
   });
 
+  // ── Load MCP servers from user settings ──
+  const mcpServers = loadUserMcpServers();
+
+  // ── Build system prompt append with user title ──
+  const userTitle = config.userTitle || '冯董';
+  const systemPromptAppend = `你正在通过微信与用户聊天。请称呼用户为"${userTitle}"。`;
+
   // ── Create the persistent Claude session (keeps process warm) ──
   const persistentSession = new PersistentClaudeSession({
     cwd: session.workingDirectory || config.workingDirectory,
     model: session.model,
     permissionMode: session.permissionMode ?? config.permissionMode,
+    mcpServers,
+    systemPromptAppend,
   });
 
   // The persistent session connects lazily on the first message.
   // This avoids the SDK's ProcessTransport race condition at startup.
 
+  // ── Cancel signal for interrupting execution ──
+  const cancelController = new AbortController();
+  const cancelSignal = cancelController.signal;
+
   // -- Wire the monitor callbacks --
 
   const callbacks: MonitorCallbacks = {
     onMessage: async (msg: WeixinMessage) => {
-      await handleMessage(msg, account, session, sessionStore, permissionBroker, sender, config, sharedCtx, api, persistentSession);
+      await handleMessage(msg, account, session, sessionStore, permissionBroker, sender, config, sharedCtx, api, persistentSession, cancelSignal);
     },
     onSessionExpired: () => {
       logger.warn('Session expired, will keep retrying...');
@@ -304,6 +364,7 @@ async function handleMessage(
   sharedCtx: { lastContextToken: string },
   api: WeChatApi,
   persistentSession: PersistentClaudeSession,
+  cancelSignal: AbortSignal,
 ): Promise<void> {
   // Filter: only user messages with required fields
   if (msg.message_type !== MessageType.USER) return;
@@ -321,10 +382,18 @@ async function handleMessage(
   // For voice messages with server-side transcription, use voice_text as input
   const finalText = userText || voiceText || '';
 
-  // Concurrency guard: /clear can always proceed (force-reset stuck state)
-  // Allow /status and /help during processing (read-only)
-  // Block other messages
+  // Concurrency guard: allow /cancel, /clear, /status, /help during processing
+  // Block all other messages
   if (session.state === 'processing') {
+    if (userText.startsWith('/cancel') || userText.startsWith('/stop')) {
+      // ── Interrupt the current execution ──
+      logger.info('User requested interrupt via /cancel');
+      await persistentSession.interrupt();
+      session.state = 'idle';
+      sessionStore.save(account.accountId, session);
+      await sender.sendText(fromUserId, contextToken, '🛑 已中断执行');
+      return;
+    }
     if (userText.startsWith('/status') || userText.startsWith('/help') || userText.startsWith('/clear')) {
       // Allowed through: /clear resets state, /status and /help are read-only
     } else {
@@ -375,8 +444,22 @@ async function handleMessage(
 
     const result: CommandResult = routeCommand(ctx);
 
+    if (result.handled && result.cancelRequested) {
+      // Shouldn't normally reach here since /cancel during processing
+      // is handled above; but handle it just in case
+      await persistentSession.interrupt();
+      return;
+    }
+
     if (result.handled && result.reply) {
-      await sender.sendText(fromUserId, contextToken, result.reply);
+      // For /status, append balance info
+      if (userText.trim() === '/status' || userText.trim().startsWith('/status ')) {
+        const balance = await getBalanceInfo();
+        const reply = balance ? `${result.reply}\n${balance}` : result.reply;
+        await sender.sendText(fromUserId, contextToken, reply);
+      } else {
+        await sender.sendText(fromUserId, contextToken, result.reply);
+      }
       return;
     }
 
@@ -395,6 +478,7 @@ async function handleMessage(
         config,
         api,
         persistentSession,
+        cancelSignal,
       );
       return;
     }
@@ -432,6 +516,7 @@ async function handleMessage(
     config,
     api,
     persistentSession,
+    cancelSignal,
   );
 }
 
@@ -452,6 +537,7 @@ async function sendToClaude(
   config: ReturnType<typeof loadConfig>,
   api: WeChatApi,
   persistentSession: PersistentClaudeSession,
+  cancelSignal?: AbortSignal,
 ): Promise<void> {
   // Set state to processing
   session.state = 'processing';
@@ -498,6 +584,7 @@ async function sendToClaude(
       prompt: userText || '请分析这张图片',
       images,
       onText,
+      signal: cancelSignal,
       onPermissionRequest: async (toolName: string, toolInput: string) => {
         // Set state to waiting_permission
         session.state = 'waiting_permission';
@@ -565,7 +652,9 @@ async function sendToClaude(
     });
 
     // Handle result
-    if (result.error) {
+    if (result.interrupted) {
+      // Already handled by /cancel handler — just clean up
+    } else if (result.error) {
       if (!permissionWasDenied) {
         await sender.sendText(fromUserId, contextToken, `⚠️ 错误: ${result.error}`);
       }

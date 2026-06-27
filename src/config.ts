@@ -7,6 +7,8 @@ export interface Config {
   workingDirectory: string;
   model?: string;
   permissionMode?: "default" | "acceptEdits" | "plan" | "auto";
+  /** Title/address used when the bridge refers to the user (e.g. "冯董") */
+  userTitle?: string;
 }
 
 const CONFIG_DIR = join(homedir(), ".wechat-claude-code");
@@ -46,6 +48,9 @@ function parseConfigFile(content: string): Config {
           config.permissionMode = value;
         }
         break;
+      case "userTitle":
+        config.userTitle = value;
+        break;
     }
   }
   return config;
@@ -70,6 +75,9 @@ export function saveConfig(config: Config): void {
   }
   if (config.permissionMode) {
     lines.push(`permissionMode=${config.permissionMode}`);
+  }
+  if (config.userTitle) {
+    lines.push(`userTitle=${config.userTitle}`);
   }
   writeFileSync(CONFIG_PATH, lines.join("\n") + "\n", "utf-8");
   if (platform() !== "win32") {

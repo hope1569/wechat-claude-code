@@ -23,14 +23,14 @@ export interface PendingPermission {
   timer: NodeJS.Timeout;
 }
 
-export function createSessionStore() {
+export function createSessionStore(defaultWorkingDir?: string) {
   function getSessionPath(accountId: string): string {
     return join(SESSIONS_DIR, `${accountId}.json`);
   }
 
   function load(accountId: string): Session {
     return loadJson<Session>(getSessionPath(accountId), {
-      workingDirectory: process.cwd(),
+      workingDirectory: defaultWorkingDir ?? process.cwd(),
       state: 'idle',
     });
   }
@@ -42,7 +42,7 @@ export function createSessionStore() {
 
   function clear(accountId: string, currentSession?: Session): Session {
     const session: Session = {
-      workingDirectory: currentSession?.workingDirectory ?? process.cwd(),
+      workingDirectory: defaultWorkingDir ?? currentSession?.workingDirectory ?? process.cwd(),
       model: currentSession?.model,
       permissionMode: currentSession?.permissionMode,
       state: 'idle',
